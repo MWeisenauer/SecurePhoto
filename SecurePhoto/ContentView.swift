@@ -2,85 +2,173 @@
 //  ContentView.swift
 //  SecurePhoto
 //
-//  Created by Markus Weisenauer on 15.05.26.
-//
 
 import SwiftUI
-import CoreData
 
 struct ContentView: View {
-    @Environment(\.managedObjectContext) private var viewContext
-
-    @FetchRequest(
-        sortDescriptors: [NSSortDescriptor(keyPath: \Item.timestamp, ascending: true)],
-        animation: .default)
-    private var items: FetchedResults<Item>
+    @StateObject private var uploadManager = UploadManager()
+    @State private var config = FTPSConfig.load()
+    @State private var showCamera = false
+    @State private var showSettings = false
+    @State private var showFTPNav = false
 
     var body: some View {
-        NavigationView {
-            List {
-                ForEach(items) { item in
-                    NavigationLink {
-                        Text("Item at \(item.timestamp!, formatter: itemFormatter)")
-                    } label: {
-                        Text(item.timestamp!, formatter: itemFormatter)
+        NavigationStack {
+            VStack(spacing: 0) {
+                ftpLocationRow
+
+                if uploadManager.uploads.isEmpty {
+                    ContentUnavailableView(
+                        "Noch keine Uploads",
+                        systemImage: "photo.badge.arrow.up",
+                        description: Text("Tippe auf das Kamera-Symbol, um ein Foto aufzunehmen und direkt auf den FTPS-Server hochzuladen.")
+                    )
+                    .frame(maxHeight: .infinity)
+                } else {
+                    List(uploadManager.uploads) { record in
+                        HStack(spacing: 12) {
+                            Image(systemName: record.statusIcon)
+                                .foregroundStyle(record.statusColor)
+                                .font(.title2)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(record.filename)
+                                    .font(.caption)
+                                    .lineLimit(1)
+                                Text("\(record.date, style: .relative)")
+                                    .foregroundStyle(.secondary)
+                                    .font(.caption2)
+                                if case .failure(let msg) = record.status {
+                                    Text(msg)
+                                        .font(.caption2)
+                                        .foregroundStyle(.red)
+                                        .lineLimit(2)
+                                }
+                            }
+                        }
+                        .padding(.vertical, 4)
                     }
+                    .listStyle(.plain)
                 }
-                .onDelete(perform: deleteItems)
             }
+            .navigationTitle("SecurePhoto")
             .toolbar {
-                ToolbarItem(placement: .navigationBarTrailing) {
-                    EditButton()
-                }
-                ToolbarItem {
-                    Button(action: addItem) {
-                        Label("Add Item", systemImage: "plus")
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        showSettings = true
+                    } label: {
+                        Image(systemName: "gearshape")
                     }
                 }
             }
-            Text("Select an item")
+            .safeAreaInset(edge: .bottom) {
+                Button {
+                    showCamera = true
+                } label: {
+                    Label("Foto aufnehmen", systemImage: "camera.fill")
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 4)
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.large)
+                .padding()
+                .disabled(uploadManager.isUploading)
+            }
+            .overlay {
+                if uploadManager.isUploading {
+                    ZStack {
+                        Color.black.opacity(0.35).ignoresSafeArea()
+                        VStack(spacing: 12) {
+                            Text("Wird hochgeladen…")
+                                .foregroundStyle(.white)
+                                .font(.subheadline.weight(.medium))
+                            ProgressView(value: uploadManager.uploadProgress)
+                                .progressViewStyle(.linear)
+                                .tint(.white)
+                                .frame(width: 220)
+                                .animation(.easeInOut(duration: 0.2), value: uploadManager.uploadProgress)
+                            Text("\(Int(uploadManager.uploadProgress * 100)) %")
+                                .foregroundStyle(.white.opacity(0.85))
+                                .font(.caption.monospacedDigit())
+                                .contentTransition(.numericText())
+                        }
+                        .padding(.horizontal, 32)
+                        .padding(.vertical, 24)
+                        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 18))
+                    }
+                }
+            }
+            .alert("Fehler", isPresented: Binding(
+                get: { uploadManager.errorMessage != nil },
+                set: { if !$0 { uploadManager.errorMessage = nil } }
+            )) {
+                Button("OK") { uploadManager.errorMessage = nil }
+            } message: {
+                Text(uploadManager.errorMessage ?? "")
+            }
+        }
+        .fullScreenCover(isPresented: $showCamera) {
+            CameraView { image in
+                Task {
+                    await uploadManager.uploadPhoto(image, config: config)
+                }
+            }
+        }
+        .sheet(isPresented: $showSettings, onDismiss: {
+            config = FTPSConfig.load()
+        }) {
+            FTPSSettingsView(config: $config)
+        }
+        .sheet(isPresented: $showFTPNav, onDismiss: {
+            config = FTPSConfig.load()
+        }) {
+            FTPNavigationView(config: $config)
         }
     }
 
-    private func addItem() {
-        withAnimation {
-            let newItem = Item(context: viewContext)
-            newItem.timestamp = Date()
-
-            do {
-                try viewContext.save()
-            } catch {
-                // Replace this implementation with code to handle the error appropriately.
-                // fatalError() causes the application to generate a crash log and terminate. You should not use this function in a shipping application, although it may be useful during development.
-                let nsError = error as NSError
-                fatalError("Unresolved error \(nsError), \(nsError.userInfo)")
+    private var ftpLocationRow: some View {
+        Button {
+            showFTPNav = true
+        } label: {
+            HStack(spacing: 12) {
+                Image(systemName: "folder.fill")
+                    .foregroundStyle(.blue)
+                    .font(.title3)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Speicherort")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Text(config.remotePath.isEmpty ? "/" : config.remotePath)
+                        .font(.callout)
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                        .truncationMode(.head)
+                }
+                Spacer()
+                Image(systemName: "chevron.right")
+                    .foregroundStyle(.tertiary)
+                    .font(.caption)
             }
+            .padding(.horizontal)
+            .padding(.vertical, 10)
+            .background(Color(.secondarySystemGroupedBackground))
         }
-    }
-
-    private func deleteItems(offsets: IndexSet) {
-        withAnimation {
-            offsets.map { items[$0] }.forEach(viewContext.delete)
-
-            do {
-                try viewContext.save()
-            } catch {
-                // Replace this implementation with code to handle the error appropriately.
-                // fatalError() causes the application to generate a crash log and terminate. You should not use this function in a shipping application, although it may be useful during development.
-                let nsError = error as NSError
-                fatalError("Unresolved error \(nsError), \(nsError.userInfo)")
-            }
-        }
+        .buttonStyle(.plain)
+        .disabled(uploadManager.isUploading)
     }
 }
 
-private let itemFormatter: DateFormatter = {
-    let formatter = DateFormatter()
-    formatter.dateStyle = .short
-    formatter.timeStyle = .medium
-    return formatter
-}()
+private extension UploadRecord {
+    var statusIcon: String {
+        switch status {
+        case .success: return "checkmark.circle.fill"
+        case .failure: return "exclamationmark.circle.fill"
+        }
+    }
 
-#Preview {
-    ContentView().environment(\.managedObjectContext, PersistenceController.preview.container.viewContext)
+    var statusColor: Color {
+        switch status {
+        case .success: return .green
+        case .failure: return .red
+        }
+    }
 }
